@@ -2425,7 +2425,7 @@ function showRewardAd(onSuccess, onFail) {
             }
         }
     } catch (e) { console.log("Native Ad error:", e); }
-    showSimulatedAd(onSuccess); // no wrapper ad system: GitHub-browser fallback
+    if (onSuccess) onSuccess(); // no ad system on the public site yet: grant the reward and proceed
 }
 
 // Last resort only — GitHub URL in a browser: no Android wrapper.
