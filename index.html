@@ -2394,6 +2394,23 @@ function adFailedMsg(btnId, originalText) {
 }
 
 
+// ad-owed-v1 (Brant, Dec 24 2026): if the startup interstitial never really
+// showed (hold cap expired), we owe one impression — collect it at the death
+// screen, never mid-gameplay. Cleared after the single death-screen attempt,
+// and reset whenever a startup ad does show.
+let adOwed = false;
+function fireOwedDeathAd() {
+    if (!adOwed) return;
+    adOwed = false; // one attempt only, whatever happens (console cap may suppress)
+    if (typeof Android === 'undefined' || Android === null) return;
+    window.onInterstitialClosed = function() {}; // swallow: death screen is already up
+    try { Android.showInterstitialAd(); }
+    catch (err1) {
+        try { Android.showInterstitial(); }
+        catch (err2) { console.log("Android death interstitial error:", err1); }
+    }
+}
+
 function showInterstitialAd(onComplete) {
     // Real AdMob via the Play WebView wrapper: the wrapper injects an Android
     // object and calls window.onInterstitialClosed when the ad finishes.
@@ -2420,9 +2437,11 @@ function showInterstitialAd(onComplete) {
     const CAP_MS = 11000, INSTANT_MS = 800, RETRY_MS = 1400, WATCHDOG_MS = 60000;
     const deadline = Date.now() + CAP_MS;
     let done = false, watchdog = null;
-    const finish = () => {
+    adOwed = false; // fresh run: only owed if THIS startup hold expires unshown
+    const finish = (adShowed) => {
         if (done) return;
         done = true;
+        if (!adShowed) adOwed = true; // ad-owed-v1: collect at the death screen
         clearTimeout(watchdog);
         hideNoclip();
         pendingInterstitialDone = onComplete;
@@ -2439,7 +2458,9 @@ function showInterstitialAd(onComplete) {
                 // the noclip screen and try again shortly.
                 setTimeout(attempt, RETRY_MS);
             } else {
-                finish(); // ad showed (or cap reached): start the game
+                // Delayed callback = ad really showed. Instant callback past
+                // the cap = never showed: start anyway, ad is owed (ad-owed-v1).
+                finish(shownFor >= INSTANT_MS);
             }
         };
         try { Android.showInterstitialAd(); }
@@ -2448,29 +2469,64 @@ function showInterstitialAd(onComplete) {
             catch (err2) {
                 console.log("Android interstitial error:", err1);
                 if (Date.now() < deadline) setTimeout(attempt, RETRY_MS);
-                else finish();
+                else finish(false); // bridge never showed anything: ad is owed
             }
         }
     };
-    watchdog = setTimeout(finish, WATCHDOG_MS);
+    watchdog = setTimeout(() => finish(true), WATCHDOG_MS); // no callback = assume it showed
     attempt();
 }
 
+// rewarded-timeout-v1 (Dec 24 2026): the wrapper only calls
+// window.onRewardEarned on success — no-fill or an early close used to leave
+// the prompt sitting forever with no message, and a throwing bridge fell
+// through to a free grant. Now, with a bridge present: an 18s bounded
+// timeout (or an explicit failure callback, if the wrapper ever sends one)
+// runs onFail — the existing "AD UNAVAILABLE — TRY AGAIN LATER" button
+// message — and grants nothing. Grant is exactly once per attempt. A late
+// onRewardEarned after the timeout still grants (the ad really was watched;
+// 18s can expire mid-ad), unless a newer attempt already granted or failure
+// was explicit. No bridge (public web): immediate grant, as before.
+let rewardAttemptSeq = 0, rewardGrantedSeq = 0, rewardPendingSeq = 0;
 function showRewardAd(onSuccess, onFail) {
-    // Real AdMob via the Play WebView wrapper (restored from the original index):
-    // the wrapper injects an Android object and calls window.onRewardEarned
-    // when the ad completes. This runs first so wrapper players always get the real ad.
-    try {
-        if (typeof Android !== 'undefined' && Android !== null) {
-            window.onRewardEarned = onSuccess;
-            try { Android.showRewardAd(); return; }
-            catch (err1) {
-                try { Android.showRewardedAd(); return; }
-                catch (err2) { console.log("Android error:", err1); }
-            }
+    if (typeof Android === 'undefined' || Android === null) {
+        if (onSuccess) onSuccess(); // no ad system on the public site: grant and proceed
+        return;
+    }
+    if (rewardPendingSeq) return; // an attempt is already outstanding; no stacking
+    const seq = ++rewardAttemptSeq;
+    rewardPendingSeq = seq;
+    let settled = false; // granted or explicitly failed: late callbacks are dead
+    let failShown = false; // onFail runs at most once per attempt
+    const grant = () => {
+        if (settled || seq <= rewardGrantedSeq) return;
+        settled = true;
+        rewardGrantedSeq = seq;
+        if (rewardPendingSeq === seq) rewardPendingSeq = 0;
+        clearTimeout(timer);
+        if (onSuccess) onSuccess();
+    };
+    const fail = (explicit) => {
+        if (settled || seq <= rewardGrantedSeq) return;
+        if (explicit) settled = true; // wrapper said no: a late earn must not grant
+        if (rewardPendingSeq === seq) rewardPendingSeq = 0;
+        clearTimeout(timer);
+        if (!failShown) { failShown = true; if (onFail) onFail(); }
+        // Timeout (not explicit): window.onRewardEarned stays armed for a
+        // late grant; a retry overwrites it and seq guards double-granting.
+    };
+    const timer = setTimeout(() => fail(false), 18000);
+    window.onRewardEarned = grant;
+    window.onRewardFailed = () => fail(true);
+    window.onRewardAdFailed = () => fail(true);
+    try { Android.showRewardAd(); return; }
+    catch (err1) {
+        try { Android.showRewardedAd(); return; }
+        catch (err2) {
+            console.log("Android error:", err1);
+            fail(true); // bridge present but broken: message, never a free grant
         }
-    } catch (e) { console.log("Native Ad error:", e); }
-    if (onSuccess) onSuccess(); // no ad system on the public site yet: grant the reward and proceed
+    }
 }
 
 // Last resort only — GitHub URL in a browser: no Android wrapper.
@@ -2825,6 +2881,7 @@ function showDeathScreen(title, lore, tip){
     }
     
     reviveScreen.style.display='flex';
+    fireOwedDeathAd(); // ad-owed-v1: one attempt, death screen already up
 }
 
 function pauseGame(){
