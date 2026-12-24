@@ -2362,7 +2362,8 @@ function selectDifficulty(level, e) {
     setTimeout(() => {
         buildWorld();
         setTimeout(() => {
-            document.getElementById('noclip-screen').classList.remove('active');
+            // ad-hold-retry-v1: noclip screen stays up while the ad loads;
+            // showInterstitialAd removes it when the game actually starts.
             showInterstitialAd(() => {
                 startGame();
             });
@@ -2394,21 +2395,65 @@ function adFailedMsg(btnId, originalText) {
 
 
 function showInterstitialAd(onComplete) {
-    // Real AdMob via the Play WebView wrapper (restored from the original index):
-    // the wrapper injects an Android object and calls window.onInterstitialClosed
-    // when the ad finishes. This runs first so wrapper players always get the real ad.
-    try {
-        if (typeof Android !== 'undefined' && Android !== null) {
-            window.onInterstitialClosed = onComplete;
-            try { Android.showInterstitialAd(); return; }
-            catch (err1) {
-                try { Android.showInterstitial(); return; }
-                catch (err2) { console.log("Android interstitial error:", err1); }
+    // Real AdMob via the Play WebView wrapper: the wrapper injects an Android
+    // object and calls window.onInterstitialClosed when the ad finishes.
+    // ad-hold-retry-v1 (Brant, Dec 24 2026: "Hold the start screen until
+    // it's ready"): a single show call races AdMob's preload — if the ad
+    // isn't loaded yet nothing shows and the impression is lost. So hold
+    // the NOCLIPPING screen and retry: an onInterstitialClosed that fires
+    // almost instantly (<800ms) means "not shown yet", retry after 1.4s,
+    // up to an 11s cap, then start anyway (never hang). A callback that
+    // takes longer means the ad really showed. While an attempt is
+    // outstanding with no callback, assume the ad is on screen and never
+    // call show again (no stacking); a 60s watchdog covers a lost callback.
+    // No Android bridge (web/Playgama): proceed immediately, as before.
+    const hideNoclip = () => {
+        const n = document.getElementById('noclip-screen');
+        if (n) n.classList.remove('active');
+    };
+    if (typeof Android === 'undefined' || Android === null) {
+        hideNoclip();
+        pendingInterstitialDone = onComplete;
+        finishInterstitial(); // no wrapper ad system: proceed immediately
+        return;
+    }
+    const CAP_MS = 11000, INSTANT_MS = 800, RETRY_MS = 1400, WATCHDOG_MS = 60000;
+    const deadline = Date.now() + CAP_MS;
+    let done = false, watchdog = null;
+    const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(watchdog);
+        hideNoclip();
+        pendingInterstitialDone = onComplete;
+        finishInterstitial(); // starts the game exactly once
+    };
+    const attempt = () => {
+        if (done) return;
+        const t0 = Date.now();
+        window.onInterstitialClosed = () => {
+            if (done) return;
+            const shownFor = Date.now() - t0;
+            if (shownFor < INSTANT_MS && Date.now() < deadline) {
+                // Came back instantly: ad wasn't loaded/shown. Keep holding
+                // the noclip screen and try again shortly.
+                setTimeout(attempt, RETRY_MS);
+            } else {
+                finish(); // ad showed (or cap reached): start the game
+            }
+        };
+        try { Android.showInterstitialAd(); }
+        catch (err1) {
+            try { Android.showInterstitial(); }
+            catch (err2) {
+                console.log("Android interstitial error:", err1);
+                if (Date.now() < deadline) setTimeout(attempt, RETRY_MS);
+                else finish();
             }
         }
-    } catch (e) { console.log("Native interstitial error:", e); }
-    pendingInterstitialDone = onComplete;
-    finishInterstitial(); // no wrapper ad system: proceed immediately
+    };
+    watchdog = setTimeout(finish, WATCHDOG_MS);
+    attempt();
 }
 
 function showRewardAd(onSuccess, onFail) {
@@ -4389,7 +4434,8 @@ function continueSavedRun() {
         buildWorld();
         pendingWorldRestore = null;
         setTimeout(() => {
-            document.getElementById('noclip-screen').classList.remove('active');
+            // ad-hold-retry-v1: noclip screen stays up while the ad loads;
+            // showInterstitialAd removes it when the game actually starts.
             showInterstitialAd(() => { startGameWithRestore(save); });
         }, 500);
     }, 100);
